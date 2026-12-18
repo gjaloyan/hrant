@@ -135,11 +135,16 @@ class FIRE_MEMORY_CONSOLIDATION(Lever):
             transcript = self._session_transcript(session)
             current_profile_snapshot = user_md_path.read_text(encoding="utf-8") if user_md_path.exists() else ""
             try:
+                # 4000, not 2000: the chain's reasoning models (GLM-5.3)
+                # spend ~1100-2500 tokens on hidden reasoning BEFORE any
+                # content; at 2000 the nightly runs returned empty/truncated
+                # JSON four nights straight (2026-12-06..09). Verified
+                # against the real failing transcript: 4000 -> finish=stop.
                 data = router().call_json(
                     TaskType.TASK_ANALYSIS,
                     CONSOLIDATION_SYSTEM,
                     f"SESSION TRANSCRIPT:\n{transcript}\n\nCURRENT USER PROFILE (for dedup):\n{current_profile_snapshot[:2000]}",
-                    max_tokens=2000,
+                    max_tokens=4000,
                     temperature=0.2,
                 )
             except Exception as exc:
