@@ -325,8 +325,9 @@ def _format_tool_ref(name: str, args: dict) -> str:
         expr = str(args.get("expression") or args.get("expr") or "").strip()[:60]
         if expr:
             return f"{name}:{expr}"
-    if name in {"web_search", "fetch_url"}:
-        target = str(args.get("query") or args.get("url") or "").strip()[:80]
+    if name in {"web_search", "fetch_url", "news"}:
+        target = str(args.get("query") or args.get("url")
+                     or args.get("topics") or "").strip()[:80]
         if target:
             return f"{name}:{target}"
     return name

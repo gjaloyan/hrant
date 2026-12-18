@@ -2584,12 +2584,17 @@ class TelegramBot:
                         # TTS failures was painful. Cap the trace so
                         # we don't ship a 5KB stack into TG.
                         log.warning("TTS reply failed: %s", _tts_err, exc_info=True)
-                        try:
-                            await update.message.reply_text(
-                                f"⚠️ Voice reply failed: {str(_tts_err)[:300]}"
-                            )
-                        except Exception:
-                            pass
+                        # Once per failure streak, like the no-audio case
+                        # above: the trace is in the log, not for the chat.
+                        if not self._voice_failure_told:
+                            self._voice_failure_told = True
+                            try:
+                                await update.message.reply_text(
+                                    "⚠️ Voice reply is unavailable right "
+                                    "now — answered in text."
+                                )
+                            except Exception:
+                                pass
 
                     # No session row here: run_unified persists every turn
                     # itself (both lanes). The copy this used to append was

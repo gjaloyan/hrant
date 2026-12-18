@@ -99,6 +99,12 @@ BASE_TOOLS: Final[frozenset[str]] = frozenset({
     # that he install a headless browser — while one sat behind that bundle.
     # It is owner-gated inside its own handler, so BASE costs no privilege.
     "fetch_url", "web_search", "agent_browser",
+    # What is happening now (2026-12). Standing market checks reported "news,
+    # DXY, yields, ETF flows: not checked" for weeks because search engines
+    # answer news queries badly and the price sources they found refuse this
+    # server. A question about the market arrives on any turn, so these are
+    # BASE: behind a bundle they would be the gap they were built to close.
+    "news", "market_snapshot",
     # Multimodal. read_captcha joins its vision sibling in BASE (2026-08-17)
     # for the reason written all over this file: a character challenge appears
     # in the middle of a browsing turn, on any turn, with no warning. Behind a

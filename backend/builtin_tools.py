@@ -695,6 +695,9 @@ def _list_scheduled_handler(scope: str = "mine", horizon_days: int = 7) -> str:
         }
         if meta.get("series"):
             entry["series"] = meta.get("series")
+        if meta.get("inputs"):
+            entry["inputs"] = [str(i.get("tool") or "") for i in meta["inputs"]
+                               if isinstance(i, dict)]
         # How the series has actually been going. Asked "are you
         # monitoring?", the agent could only read back the timetable.
         if meta.get("last_run_at"):
@@ -709,9 +712,17 @@ def _list_scheduled_handler(scope: str = "mine", horizon_days: int = 7) -> str:
             entry["last_run"] = _local_stamp(meta["last_run_at"])
             entry["last_run_result"] = {
                 "sent": "sent a report", "silent": "nothing to report",
+                "failed": "failed",
             }.get(meta.get("last_outcome") or "", meta.get("last_outcome") or "")
             if meta.get("last_sent_at"):
                 entry["last_report_sent"] = _local_stamp(meta["last_sent_at"])
+            if meta.get("failed_in_a_row"):
+                # The series still runs; this says it has not been working.
+                entry["failing"] = {
+                    "runs_in_a_row": int(meta["failed_in_a_row"]),
+                    "since": _local_stamp(meta.get("failing_since") or ""),
+                    "last_error": str(meta.get("last_error") or "")[:200],
+                }
         if meta.get("last_report"):
             entry["last_report_head"] = str(meta["last_report"])[:240]
         out.append(entry)
@@ -2584,6 +2595,7 @@ def _schedule_task_handler(
     every: str = "",
     first_run_at: str = "",
     name: str = "",
+    inputs=None,
 ) -> str:
     """DO something later or on an interval, in the background (2026-10-27).
 
@@ -2623,10 +2635,17 @@ def _schedule_task_handler(
     except ValueError:
         return json.dumps({"ok": False, "error": (
             "first_run_at must be UTC 'YYYY-MM-DDTHH:MM:SSZ'")}, ensure_ascii=False)
+    from .scheduled_runs import check_inputs
+    run_inputs, bad = check_inputs(inputs)
+    if bad:
+        return json.dumps({"ok": False, "error": bad}, ensure_ascii=False)
+    meta = {"name": (name or "").strip()[:80]}
+    if run_inputs:
+        meta["inputs"] = run_inputs
     try:
         row = schedule(target_speaker=requester, text=text, due_at=due,
                        requested_by=requester, kind="agent_task", repeat=repeat,
-                       meta={"name": (name or "").strip()[:80]})
+                       meta=meta)
     except Exception as e:
         return json.dumps({"ok": False, "error": str(e)[:300]}, ensure_ascii=False)
     return json.dumps({
@@ -2636,6 +2655,7 @@ def _schedule_task_handler(
         "name": row["meta"].get("name") or "",
         "first_run_at": row["due_at"],
         "every": row.get("repeat") or "once",
+        "inputs": [i["tool"] for i in run_inputs],
         "note": ("Each run works on its own and messages the user only with "
                  "a result worth sending; there is no status message per run."),
     }, ensure_ascii=False)
@@ -3443,6 +3463,18 @@ def _forget_fact_handler(query: str = "", fact_ids=None,
     }, ensure_ascii=False)
 
 
+def _news_handler(topics: str = "", query: str = "", hours: float = 24,
+                  limit: int = 15) -> str:
+    from .tools.news import headlines
+    return json.dumps(headlines(query=query, topics=topics, hours=hours,
+                                limit=limit), ensure_ascii=False)
+
+
+def _market_snapshot_handler(assets: str = "") -> str:
+    from .tools.markets import snapshot
+    return json.dumps(snapshot(assets), ensure_ascii=False)
+
+
 def register_builtin_tools() -> None:
     reg = get_registry()
     if "web_search" in reg.tools:
@@ -3520,6 +3552,73 @@ def register_builtin_tools() -> None:
             "required": ["url"],
         },
         handler=_fetch_url_handler,
+    )
+
+    reg.register_func(
+        name="news",
+        description=(
+            "Recent headlines, newest first, read from news publishers' own "
+            "feeds — dated and sourced. The tool for what is happening: "
+            "markets, economy, geopolitics, crypto, a company, a country. "
+            "`topics` reads whole desks (crypto, markets, world, business, "
+            "tech); `query` searches all news for a subject (e.g. \"bitcoin "
+            "ETF flows\", \"Fed decision\"). Use both for a wide picture. "
+            "Each item has its age and a link; open the link with fetch_url "
+            "when the headline is not enough. An empty result is a gap in "
+            "the feeds, not proof that nothing happened. For pages that do "
+            "not change by the hour, search the web instead."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "topics": {
+                    "type": "string",
+                    "description": ("Comma-separated desks: crypto, markets, "
+                                    "world, business, tech."),
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Subject to search across all news.",
+                },
+                "hours": {
+                    "type": "number",
+                    "description": "How far back, in hours (default 24).",
+                    "default": 24,
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max headlines (default 15, max 60).",
+                    "default": 15,
+                },
+            },
+        },
+        handler=_news_handler,
+    )
+
+    reg.register_func(
+        name="market_snapshot",
+        description=(
+            "The markets right now in one call: BTC, ETH and any coins you "
+            "name (spot price, 24h change and range, volume), total crypto "
+            "market cap and dominance, Fear & Greed, perpetual futures "
+            "(funding, open interest, long/short ratio), S&P 500 and Nasdaq "
+            "with futures, the dollar index (DXY), the US 10-year yield, "
+            "VIX, gold and oil, and high-impact economic releases from three "
+            "hours ago to two days ahead. A source that failed is listed "
+            "under `unavailable` — report it as such, never guess its value."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "assets": {
+                    "type": "string",
+                    "description": ("Extra coins by ticker, comma-separated "
+                                    "(e.g. \"PEPE, SOL\"). BTC and ETH are "
+                                    "always included."),
+                },
+            },
+        },
+        handler=_market_snapshot_handler,
     )
 
     reg.register_func(
@@ -4041,6 +4140,10 @@ def register_builtin_tools() -> None:
             "the user later tells you one of them changed — they bought, "
             "sold, a date moved — replace the task in that same turn "
             "(`cancel_scheduled`, then this tool) and say so.\n\n"
+            "Data each run must weigh goes in `inputs`: the system fetches it "
+            "just before every run and puts it in front of the run, so a "
+            "market check sees prices and news even on a run that would have "
+            "skipped looking. Only tools that read can be inputs.\n\n"
             "Not this tool for fixed words at a time (`schedule_message`) "
             "or for tracking a to-do (`add_todo`). Owner/trusted only; the "
             "result goes to the person who asked."
@@ -4072,6 +4175,24 @@ def register_builtin_tools() -> None:
                     "type": "string",
                     "description": "A short label for lists, e.g. 'PEPE buy "
                                    "signal' or 'evening market review'.",
+                },
+                "inputs": {
+                    "type": "array",
+                    "description": (
+                        "Read-only tool calls fetched before every run, at "
+                        "most 8, e.g. [{\"tool\": \"market_snapshot\", "
+                        "\"args\": {\"assets\": \"PEPE\"}}, {\"tool\": "
+                        "\"news\", \"args\": {\"topics\": "
+                        "\"crypto,markets,world\", \"hours\": 2}}]."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"type": "string"},
+                            "args": {"type": "object"},
+                        },
+                        "required": ["tool"],
+                    },
                 },
             },
             "required": ["instruction"],

@@ -480,18 +480,27 @@ def recover_stuck_deliveries() -> int:
     WebUI history shows the truth ("interrupted by restart") and
     the owner can decide to reschedule manually.
 
+    A repeating row is not re-sent either, but its series goes on: the
+    next occurrence is queued as after any failed run (`_settle_failure`).
+    Until 2026-12 a restart ended the series for good — three of the five
+    standing tasks that died on prod in Nov-Dec died of a deploy or a
+    reboot landing mid-run, and the owner found out days later by asking.
+
     Returns the number of rows recovered."""
     with _LEDGER_LOCK:
         rows = _read_all()
-        n = 0
+        recovered = []
         for r in rows:
             if r.get("status") == "delivering":
                 r["status"] = "failed"
                 r["last_error"] = "interrupted by restart"
-                n += 1
-        if n:
+                recovered.append(dict(r))
+        if recovered:
             _write_all(rows)
-        return n
+    summary: dict = {}
+    for r in recovered:
+        _settle_failure(r, "interrupted by restart", summary)
+    return len(recovered)
 
 
 def due_now() -> list[dict]:
@@ -654,6 +663,7 @@ def deliver_due() -> dict:
                 mark_failed(row["id"], str(e)[:200])
                 summary["failed"].append({"id": row["id"],
                                           "error": str(e)[:200]})
+                _settle_failure(row, str(e), summary)
             continue
         if row.get("kind") == "check_in":
             try:
@@ -664,6 +674,7 @@ def deliver_due() -> dict:
             except Exception as e:
                 mark_failed(row["id"], str(e)[:200])
                 summary["failed"].append({"id": row["id"], "error": str(e)[:200]})
+                _settle_failure(row, str(e), summary)
             continue
         ok, err = deliver(row)
         if ok:
@@ -671,7 +682,76 @@ def deliver_due() -> dict:
             _rearm(row, summary)
         else:
             summary["failed"].append({"id": row["id"], "error": err})
+            _settle_failure(row, err, summary)
     return summary
+
+
+# A series survives failed runs and stops only when they have kept failing
+# for this long AND this many times in a row: a provider outage of a few
+# hours (2026-12-07: Codex quota gone for 58 hours) must not end a monitor
+# that the next healthy run would have continued, and a series that can
+# never succeed must not run forever unseen.
+GIVE_UP_AFTER = timedelta(hours=24)
+GIVE_UP_MIN_FAILURES = 3
+
+
+def _settle_failure(row: dict, error: str, summary: dict) -> None:
+    """After a run of a repeating row failed: queue the next one, or stop
+    the series and tell the person it was for. Never raises.
+
+    Before 2026-12 one failed run ended its series silently. Five standing
+    tasks died that way on prod in Nov-Dec — a deploy or reboot mid-run
+    three times, an API timeout once, an exhausted quota once — and each
+    time the owner discovered it by asking "aren't you monitoring?".
+    """
+    try:
+        if not normalize_repeat(row.get("repeat")):
+            return
+        meta = row.get("meta") or {}
+        now = datetime.now(timezone.utc)
+        failures = int(meta.get("failed_in_a_row") or 0) + 1
+        since_iso = meta.get("failing_since") or now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            since = datetime.strptime(since_iso, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc)
+        except ValueError:
+            since = now
+        if failures >= GIVE_UP_MIN_FAILURES and now - since >= GIVE_UP_AFTER:
+            _tell_series_stopped(row, failures, since, error)
+            summary.setdefault("stopped", []).append(row.get("id"))
+            return
+        _rearm(row, summary, outcome="failed", error=error)
+    except Exception as e:
+        log.warning("could not settle failed row %s: %s", row.get("id"), e)
+
+
+def _tell_series_stopped(row: dict, failures: int, since: datetime,
+                         error: str) -> None:
+    """One message to the person a stopped series was working for, so the
+    stop is seen the day it happens rather than discovered."""
+    meta = row.get("meta") or {}
+    target = row.get("target_speaker") or row.get("requested_by") or ""
+    if not target:
+        return
+    what = meta.get("name") or (row.get("text") or "").strip()[:80]
+    note = (
+        f"⚠️ The scheduled task “{what}” has stopped: its last {failures} "
+        f"runs failed, the first at {since.strftime('%Y-%m-%d %H:%M')} UTC. "
+        f"Last error: {(error or 'unknown')[:200]}. "
+        "Ask me to start it again once the cause is fixed."
+    )
+    log.warning("series %s stopped after %d failed runs: %s",
+                _series_id(row), failures, error)
+    try:
+        from .follow_up import in_quiet_hours
+        ok, err = send_to_speaker(target, note, "scheduled task stopped",
+                                  silent=in_quiet_hours(datetime.now(timezone.utc)))
+        if not ok:
+            log.warning("could not tell %s that series %s stopped: %s",
+                        target, _series_id(row), err)
+    except Exception as e:
+        log.warning("could not tell %s that series %s stopped: %s",
+                    target, _series_id(row), e)
 
 
 def send_to_speaker(target_speaker: str, text: str,
@@ -753,9 +833,9 @@ def run_agent_task(row: dict) -> tuple[str, str]:
     decides: the answer is the message, [SILENT] is silence
     (backend/scheduled_runs.py).
 
-    Raises on failure so the caller marks the row failed and the series
-    stops; a standing task that quietly errors every morning is worse than
-    one that visibly stops.
+    Raises on failure so the caller marks the row failed; the series goes
+    on and is stopped, with a message to the user, only when its runs keep
+    failing (`_settle_failure`).
     """
     from .agent import Agent
     from . import scheduled_runs as bg
@@ -772,8 +852,14 @@ def run_agent_task(row: dict) -> tuple[str, str]:
     series = meta.get("series") or row.get("id") or "once"
     log.info("running scheduled agent task %s (series %s) for %s",
              row.get("id"), series, target)
+    try:
+        gathered = bg.gather(meta.get("inputs") or [], target)
+    except Exception as e:      # the run goes ahead and fetches for itself
+        log.warning("scheduled task %s: inputs not gathered: %s", row.get("id"), e)
+        gathered = ""
     answer = Agent().run(
-        bg.run_prompt(text, previous=meta.get("last_report") or ""),
+        bg.run_prompt(text, previous=meta.get("last_report") or "",
+                      gathered=gathered),
         channel=channel, speaker_id=target,
         session_key=f"task:{series}", background=True,
     )
@@ -800,14 +886,13 @@ def run_agent_task(row: dict) -> tuple[str, str]:
 
 
 def _rearm(row: dict, summary: dict, *, last_report: Optional[str] = None,
-           outcome: str = "") -> None:
-    """Queue the next occurrence of a repeating row, AFTER it delivered.
+           outcome: str = "", error: str = "") -> None:
+    """Queue the next occurrence of a repeating row, AFTER this one ran.
 
-    After, not before, and only on success: a row that re-arms itself up
-    front would keep firing while its deliveries fail, and the user would
-    receive a daily digest that never arrives while the ledger fills with
-    attempts. A failed delivery stops the series, which is visible and
-    reportable — the failure mode we want.
+    After, not before: a row that re-arms itself up front would keep firing
+    while its deliveries fail. A failed run re-arms too (outcome "failed",
+    via `_settle_failure`), counting the failures in a row so the series
+    can be stopped — and the stop told — when they do not end.
 
     The new row is a fresh entry rather than a status reset on this one,
     so the ledger keeps an honest record of what was actually sent.
@@ -833,13 +918,20 @@ def _rearm(row: dict, summary: dict, *, last_report: Optional[str] = None,
         # What the last run did, for "is it running?" — a schedule alone
         # says when the next one is due, not that the last one worked
         # (2026-11-05: "I cannot confirm how the last check went").
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if outcome:
-            stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             meta["runs"] = int(meta.get("runs") or 0) + 1
             meta["last_run_at"] = stamp
             meta["last_outcome"] = outcome
             if outcome == "sent":
                 meta["last_sent_at"] = stamp
+        if outcome == "failed":
+            meta["failed_in_a_row"] = int(meta.get("failed_in_a_row") or 0) + 1
+            meta.setdefault("failing_since", stamp)
+            meta["last_error"] = (error or "unknown")[:200]
+        else:
+            for key in ("failed_in_a_row", "failing_since", "last_error"):
+                meta.pop(key, None)
         with _LEDGER_LOCK:
             if _is_cancelled_unlocked(_read_all(), row):
                 log.info(

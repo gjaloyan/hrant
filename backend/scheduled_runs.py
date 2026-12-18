@@ -58,16 +58,104 @@ REFUSAL = (
 )
 
 
-def run_prompt(instruction: str, *, previous: str = "", what: str = "task") -> str:
+MAX_INPUTS = 8
+_INPUT_CHARS = 7000
+
+
+def check_inputs(inputs) -> tuple[list[dict], str]:
+    """(clean inputs, error) for a task's `inputs`: [{tool, args}, ...].
+
+    Only tools that READ may be inputs. They run before every run, with no
+    model deciding, so anything that changes the world would happen on a
+    timer nobody reviews. Accepts a list, one dict, or their JSON text.
+    """
+    import json
+    from .tool_registry import ToolEffect, get_registry
+    if inputs in (None, "", [], {}):
+        return [], ""
+    if isinstance(inputs, str):
+        try:
+            inputs = json.loads(inputs)
+        except ValueError:
+            return [], "inputs must be a JSON list of {\"tool\": ..., \"args\": {...}}"
+    if isinstance(inputs, dict):
+        inputs = [inputs]
+    if not isinstance(inputs, list):
+        return [], "inputs must be a list of {\"tool\": ..., \"args\": {...}}"
+    if len(inputs) > MAX_INPUTS:
+        return [], f"at most {MAX_INPUTS} inputs"
+    reg = get_registry()
+    clean = []
+    for item in inputs:
+        if not isinstance(item, dict):
+            return [], "each input is {\"tool\": ..., \"args\": {...}}"
+        name = str(item.get("tool") or "").strip()
+        args = item.get("args") or {}
+        if not isinstance(args, dict):
+            return [], f"args of {name or 'an input'} must be an object"
+        tool = reg.tools.get(name)
+        if tool is None:
+            return [], f"unknown tool in inputs: {name!r}"
+        if tool.resolve_semantics(args).effect != ToolEffect.READ:
+            return [], f"{name} changes things; only tools that read can be inputs"
+        clean.append({"tool": name, "args": args})
+    return clean, ""
+
+
+def gather(inputs, speaker_id: str) -> str:
+    """Run a task's inputs and return them as one block for its prompt.
+
+    Why code and not the prompt (2026-11): a half-hourly check told to weigh
+    news, macro and ETF flows reported "not checked" in most of 401 runs,
+    and five nightly reviews in a row flagged it; a prompt line did not hold
+    it. Fetched here, the data is in front of the run whatever it decides.
+    Never raises; a failed input says so in its place.
+    """
+    from datetime import datetime, timezone
+    from .roles import reset_current_speaker, set_current_speaker
+    from .tool_registry import get_registry
+    clean, _err = check_inputs(inputs)
+    if not clean:
+        return ""
+    reg = get_registry()
+    token = set_current_speaker(speaker_id or None)
+    parts = []
+    try:
+        for item in clean:
+            try:
+                text, is_error = reg.execute(item["tool"], dict(item["args"]))
+            except Exception as e:
+                text, is_error = f"{type(e).__name__}: {e}", True
+            text = str(text or "")
+            if len(text) > _INPUT_CHARS:
+                text = text[:_INPUT_CHARS] + " …[truncated]"
+            label = item["tool"] + (" " + _json_args(item["args"]) if item["args"] else "")
+            parts.append(f"### {label}{' (FAILED)' if is_error else ''}\n{text}")
+    finally:
+        reset_current_speaker(token)
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return (f"Fetched by the system at {stamp}, just before this run. Read it "
+            "instead of fetching the same data again; fetch more only for "
+            "what it leaves open.\n\n" + "\n\n".join(parts))
+
+
+def _json_args(args: dict) -> str:
+    import json
+    return json.dumps(args, ensure_ascii=False, sort_keys=True)[:200]
+
+
+def run_prompt(instruction: str, *, previous: str = "", what: str = "task",
+               gathered: str = "") -> str:
     """The message a background run is woken with."""
     head = (
         f"[SCHEDULED {what.upper()} RUN — you are running in the background, "
         "not in a conversation. Nobody is waiting and you cannot ask "
         "questions.\n"
         "CHECKS: before deciding whether to report or answer "
-        f"{SILENT}, use your tools (`web_search`, `fetch_url`, `run_python`, "
-        "`read_file`, etc.) in this run to check every condition and dimension "
-        "the task asks for. Never skip a part of the task and write 'not "
+        f"{SILENT}, use your tools (`market_snapshot`, `news`, `web_search`, "
+        "`fetch_url`, `run_python`, etc.) in this run to check every "
+        "condition and dimension the task asks for; data already gathered "
+        "for this run is below. Never skip a part of the task and write 'not "
         "checked' (even if a previous report did) — check it now, and only "
         "say a source was unavailable if you actually tried to fetch or "
         "search it in this run and it failed.\n"
@@ -92,6 +180,8 @@ def run_prompt(instruction: str, *, previous: str = "", what: str = "task") -> s
             "What this task last sent the user. Do not repeat what it already "
             "said; report only what is new.\n\n" + prev[:3000]
         )
+    if (gathered or "").strip():
+        head += "\n\n## Gathered for this run\n" + gathered.strip()
     return head + "\n\n## The task\n" + (instruction or "").strip()
 
 

@@ -291,6 +291,8 @@ TOOL_ICON: dict[str, str] = {
     # Network
     "web_search": "🌐",
     "fetch_url": "🔗",
+    "news": "📰",
+    "market_snapshot": "📈",
     "search_package": "📦",
     # Skills + meta
     "list_skills": "📚",
@@ -347,6 +349,8 @@ _TOOL_PRIMARY_ARG: dict[str, str] = {
     "get_background_job": "job_id",
     "web_search": "query",
     "fetch_url": "url",
+    "news": "topics",
+    "market_snapshot": "assets",
     "search_package": "name",
     "list_skills": "tag",
     "load_skill": "name",

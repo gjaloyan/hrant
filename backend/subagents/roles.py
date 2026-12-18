@@ -138,7 +138,7 @@ ROLE_REGISTRY: dict[str, RoleConfig] = {
         name="researcher",
         description="Web research with citations — use for current-facts questions.",
         system_prompt=_RESEARCHER_PROMPT,
-        tools=("web_search", "fetch_url"),
+        tools=("web_search", "fetch_url", "news"),
         max_iterations=8,
         task_type="complex_solving",
     ),

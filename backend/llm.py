@@ -240,6 +240,7 @@ def _short_fallback_reason(err: "LLMError") -> str:
 _READ_ONLY_TOOLS: frozenset[str] = frozenset({
     "read_file", "locate_symbol", "search_knowledge", "list_skills",
     "load_skill", "load_tool_bundle", "fetch_url", "web_search",
+    "news", "market_snapshot",
     "analyze_image", "get_background_job", "list_background_jobs",
     "list_trackers", "get_tracker", "list_telegram_access",
     "list_pending_pairings", "check_subagents", "frame_problem",
@@ -1263,6 +1264,8 @@ _TOOL_LLM_RESULT_CAPS: dict[str, int] = {
     "calc": 1000,
     "web_search": 4000,
     "fetch_url": 8000,
+    "news": 7000,
+    "market_snapshot": 6000,
     # Round 11: reverted 12k -> 16k. Tighter cap from Round 10 was
     # starving the model of context (verifier confidence dropped
     # noticeably on self-analysis turns — answers cited line ranges

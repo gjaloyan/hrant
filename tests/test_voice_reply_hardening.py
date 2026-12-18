@@ -75,7 +75,9 @@ def test_voice_reply_surfaces_failure_visibly():
     assert "⚠️" in src
     # And the failure path uses reply_text so the explanation
     # appears in the same chat as the silent voice gap was.
-    assert "Voice reply failed" in src or "TTS produced no audio" in src
+    # Worded for a person, once per failure streak (2026-11/12): the raw
+    # exception, websocket URL included, used to follow every voice message.
+    assert "Voice reply is unavailable" in src
 
 
 def test_voice_reply_logs_with_exc_info():
